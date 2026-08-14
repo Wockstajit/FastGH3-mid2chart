@@ -204,9 +204,29 @@ namespace mid2chart
 			if (notes.Count < 1)
 				return notes; // ...
 			var fixedNotes = notes;
-			for (int i = fixedNotes.Count - 2; i >= 0; i--) {
-				if (IsDuplicate(notes[i], notes))
-					fixedNotes.RemoveAt(i);
+			var noteTicks = new Dictionary<long, HashSet<int>>();
+			var sectionTicks = new Dictionary<long, HashSet<long>>();
+			for (int i = fixedNotes.Count - 1; i >= 0; i--) {
+				var note = fixedNotes[i] as Note;
+				if (note != null) {
+					HashSet<int> values;
+					if (!noteTicks.TryGetValue(note.tick, out values)) {
+						values = new HashSet<int>();
+						noteTicks[note.tick] = values;
+					}
+					if (!values.Add(note.note)) fixedNotes.RemoveAt(i);
+					continue;
+				}
+
+				var section = fixedNotes[i] as NoteSection;
+				if (section != null) {
+					HashSet<long> values;
+					if (!sectionTicks.TryGetValue(section.tick, out values)) {
+						values = new HashSet<long>();
+						sectionTicks[section.tick] = values;
+					}
+					if (!values.Add(section.sus)) fixedNotes.RemoveAt(i);
+				}
 			}
 			return fixedNotes;
 		}

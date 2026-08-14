@@ -70,54 +70,65 @@ namespace mid2chart {
 		private static void WriteOpenNotes(IList<MidiEvent> track, int sec, int diff) {
 			for (int i = 0; i < track.Count; i++) {
 				var se = track[i] as SysexEvent;
-				if (se != null) {
+				if (se != null && IsPhaseShiftSysEx(se.GetData(), 1, 1)) {
 					var b = se.GetData();
-					if (b.Length == 8 && b[5] == diff && b[7] == 1) {
+					if (b[5] == 255 || b[5] == diff) {
 						long tick = RoundToValidValue((long)Math.Floor(se.AbsoluteTime*scaler));
-						long sus = 0;
+						long endTick = tick + 1;
 						for (int j = i; j < track.Count; j++) {
 							var se2 = track[j] as SysexEvent;
-							if (se2 != null) {
-								var b2 = se2.GetData();
-								if (b2.Length == 8 && b2[5] == diff && b2[7] == 0) {
-									sus = RoundToValidValue((long)Math.Floor(se2.AbsoluteTime*scaler))-tick;
-									break;
-								}
+							if (se2 != null && IsMatchingPhaseShiftSysEx(b, se2.GetData(), 0)) {
+								endTick = RoundToValidValue((long)Math.Floor(se2.AbsoluteTime*scaler));
+								break;
 							}
 						}
-						if (sus == 0) sus = 1;
 						var notetrack = s.Tracks[diff + (sec << 2)];
-						notetrack.RemoveAll(e => e.tick == tick); // why
-						notetrack.Add(new Note(Note.S, tick, sus));
+						foreach (var e in notetrack) {
+							var note = e as Note;
+							if (note != null && note.note >= Note.G && note.note <= Note.O &&
+								note.tick >= tick && note.tick < endTick)
+								note.note = Note.S;
+						}
 					}
 				}
-				// apparently note 59 is a thing, why is this "standard" all over the place for what dictates where things go and what format
 			}
 		}
 
 		private static void WriteTapSection(IList<MidiEvent> track, int sec) {
 			for (int i = 0; i < track.Count; i++) {
 				var se = track[i] as SysexEvent;
-				if (se != null) {
+				if (se != null && IsPhaseShiftSysEx(se.GetData(), 4, 1)) {
 					var b = se.GetData();
-					if (b.Length == 8 && b[5] == 255 && b[7] == 1) {
-						long tick = RoundToValidValue((long)Math.Floor(se.AbsoluteTime*scaler));
-						long sus = 0;
-						for (int j = i; j < track.Count; j++) {
-							var se2 = track[j] as SysexEvent;
-							if (se2 != null) {
-								var b2 = se2.GetData();
-								if (b2.Length == 8 && b2[5] == 255 && b2[7] == 0) {
-									sus = RoundToValidValue((long)Math.Floor(se2.AbsoluteTime*scaler))-tick;
-									break;
-								}
-							}
+					long tick = RoundToValidValue((long)Math.Floor(se.AbsoluteTime*scaler));
+					long endTick = tick + 1;
+					for (int j = i + 1; j < track.Count; j++) {
+						var se2 = track[j] as SysexEvent;
+						if (se2 != null && IsMatchingPhaseShiftSysEx(b, se2.GetData(), 0)) {
+							endTick = RoundToValidValue((long)Math.Floor(se2.AbsoluteTime*scaler));
+							break;
 						}
-						if (sus == 0) sus = 1;
-						//s.Tracks[sec << 2].Add(new Note(Note.T, tick, sus));
 					}
+					long sus = Math.Max(1, endTick - tick);
+					for (var diff = 0; diff < (int)Diffs.Count; diff++)
+						if (b[5] == 255 || b[5] == diff)
+							s.Tracks[diff + (sec << 2)].Add(new Note(Note.T, tick, sus));
 				}
 			}
+		}
+
+		// This old embedded NAudio reader leaves the MIDI event's length byte at
+		// index zero and removes F7. The seven-byte Phase Shift payload starts at 1.
+		private static bool IsPhaseShiftSysEx(byte[] data, byte code, byte value) {
+			return data != null && data.Length == 8 && data[0] == 0x08 &&
+				data[1] == 0x50 && data[2] == 0x53 && data[3] == 0x00 &&
+				data[4] == 0x00 && data[6] == code && data[7] == value;
+		}
+
+		private static bool IsMatchingPhaseShiftSysEx(byte[] start, byte[] candidate, byte value) {
+			return candidate != null && candidate.Length == 8 && candidate[0] == 0x08 &&
+				candidate[1] == 0x50 && candidate[2] == 0x53 && candidate[3] == 0x00 &&
+				candidate[4] == start[4] && candidate[5] == start[5] &&
+				candidate[6] == start[6] && candidate[7] == value;
 		}
 
 		private static void WriteNoteSection(IList<MidiEvent> track, int sec)

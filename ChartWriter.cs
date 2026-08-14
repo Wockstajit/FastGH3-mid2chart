@@ -14,6 +14,8 @@ namespace mid2chart {
 	internal static class ChartWriter {
 		public static int hopoThresh = 64;
 		private static bool dummy;
+		private static Dictionary<Note, int> noteIndexes;
+		private static MarkerIndex forceHopoMarkers, forceStrumMarkers, tapMarkers;
 		internal static void WriteChart(Song s, string path, bool dummy) {
 			ChartWriter.dummy = dummy;
 			using (var output = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite)) {
@@ -110,6 +112,22 @@ namespace mid2chart {
 		}
 
 		private static void WriteNotes(StreamWriter file, List<Event> notes, bool isKeys) {
+			noteIndexes = new Dictionary<Note, int>();
+			var forceHopos = new List<Note>();
+			var forceStrums = new List<Note>();
+			var taps = new List<Note>();
+			for (var i = 0; i < notes.Count; i++) {
+				var note = notes[i] as Note;
+				if (note == null) continue;
+				noteIndexes[note] = i;
+				if (note.note == Note.H) forceHopos.Add(note);
+				else if (note.note == Note.ohplsno) forceStrums.Add(note);
+				else if (note.note == Note.T) taps.Add(note);
+			}
+			forceHopoMarkers = new MarkerIndex(forceHopos);
+			forceStrumMarkers = new MarkerIndex(forceStrums);
+			tapMarkers = new MarkerIndex(taps);
+
 			TrackEvent _event = null;
 			Note n = null;
 			foreach (Event e in notes)
@@ -122,14 +140,17 @@ namespace mid2chart {
 				}
 				if (n != null)
 				{
-					if (Program.readOpenNotes && IsTap(n, notes)) {
+					// Force-HOPO, force-strum, and tap notes are modifier ranges, not gems.
+					if (!IsPlayableNote(n))
+						continue;
+
+					if (Program.readOpenNotes && n.note == Note.S) {
 						if (dummy || Program.editable)
 							file.WriteLine("\t" + n.tick + " = E O");
 						else
 							file.WriteLine("\t" + n.tick + " = N 7 " + n.sus);
 					} else {
-						if (n.note != Note.H && n.note != Note.T && n.note != Note.ohplsno)
-							file.WriteLine("\t" + n.tick + " = N " + n.note + " " + n.sus);
+						file.WriteLine("\t" + n.tick + " = N " + n.note + " " + n.sus);
 					}
 					if (GetNextNoteDiff(n, notes) > 0) {
 						if (IsTap(n, notes))
@@ -160,55 +181,20 @@ namespace mid2chart {
 					//also works when forcing open notes as strum by default
 					//unless forced otherwise ofc
 					check = true;
-					foreach (var hopo in notes)
-					{
-						if (!(hopo is Note))
-							continue;
-						if ((hopo as Note).note != Note.H)
-							continue;
-						if (hopo.tick > n.tick) break;
-						if (n.tick >= hopo.tick && n.tick < (hopo.tick + hopo.sus)) {
-							check = false;
-							break;
-						}
-					}
+					if (forceHopoMarkers.Contains(n.tick)) check = false;
 				} else {
 					//regular HOPO - look on forceStrum
-					foreach (var s in notes)
-					{
-						if (!(s is Note))
-							continue;
-						if ((s as Note).note != Note.ohplsno)
-							continue;
-						if (s.tick > n.tick) break;
-						if (n.tick >= s.tick && n.tick < (s.tick + s.sus))
-						{
-							check = true;
-							break;
-						}
-					}
+					check = forceStrumMarkers.Contains(n.tick);
 				}
 				if (Program.eighthHopo && (tickDiff > 64 && tickDiff <= 96)) check = !check;
 			} else { /*if (tickDiff > hopoThresh || IsChord(n, notes) || SameNoteAsPrevious(n, notes))*/
 				//not HOPO - look on forceHOPO
-				foreach (var hopo in notes)
-				{
-					if (!(hopo is Note))
-						continue;
-					if ((hopo as Note).note != Note.H)
-						continue;
-					if (hopo.tick > n.tick) break;
-					if (n.tick >= hopo.tick && n.tick < (hopo.tick + hopo.sus))
-					{
-						check = true;
-						if (Program.fixDoubleHopo && (SameNoteAsPrevious(n, notes) || SameChordAsPrevious(n, notes))) {
-							check = false;
-							break;
-						}
-						if (Program.dontForceChords && IsChord(n, notes))
-							check = false;
-						break;
-					}
+				if (forceHopoMarkers.Contains(n.tick)) {
+					check = true;
+					if (Program.fixDoubleHopo && (SameNoteAsPrevious(n, notes) || SameChordAsPrevious(n, notes)))
+						check = false;
+					if (Program.dontForceChords && IsChord(n, notes))
+						check = false;
 				}
 				if (Program.sixteenthStrum && (tickDiff > 32 && tickDiff <= 64) && !IsChord(n, notes) && !SameNoteAsPrevious(n, notes))
 					check = !check;
@@ -229,9 +215,9 @@ namespace mid2chart {
 		private static bool SameChordAsPrevious(Note n, List<Event> notes) {
 			if (!IsChord(n, notes)) return false;
 			var previousNote = new Note(0, -1, 0);
-			for (var i = notes.IndexOf(n) - 1; i >= 0; i--) {
+			for (var i = NoteIndex(n, notes) - 1; i >= 0; i--) {
 				previousNote = notes[i] as Note;
-				if (previousNote != null && n.tick - previousNote.tick != 0) {
+				if (IsPlayableNote(previousNote) && n.tick - previousNote.tick != 0) {
 					break;
 				}
 			}
@@ -270,29 +256,30 @@ namespace mid2chart {
 		}
 
 		public static List<Note> GetNotesFromChord(Note n, List<Event> notes) {
-			var chord = new List<Note> { n };
-			var index = notes.IndexOf(n);
-			for (var i = index + 1; i < notes.Count; i++) {
+			var chord = new List<Note>();
+			if (!IsPlayableNote(n)) return chord;
+			var index = NoteIndex(n, notes);
+			for (var i = index; i < notes.Count; i++) {
+				if (notes[i].tick != n.tick) break;
 				var n2 = notes[i] as Note;
-				if (n2 != null && notes[i].tick - n.tick == 0) chord.Add(n2);
-				if (n2 != null && notes[i].tick - n.tick != 0) break;
+				if (IsPlayableNote(n2)) chord.Add(n2);
 			}
 			for (var i = index - 1; i >= 0; i--) {
+				if (notes[i].tick != n.tick) break;
 				var n2 = notes[i] as Note;
-				if (n2 != null && notes[i].tick - n.tick == 0) chord.Add(n2);
-				if (n2 != null && notes[i].tick - n.tick != 0) break;
+				if (IsPlayableNote(n2)) chord.Insert(0, n2);
 			}
 			return chord;
 		}
 
 		private static bool ContainsNoteFromPreviousChord(Note n, List<Event> notes) {
-			if (!Program.rbLogic || notes.IndexOf(n) <= 1 || IsChord(n, notes))
+			if (!Program.rbLogic || NoteIndex(n, notes) <= 1 || IsChord(n, notes))
 				return false;
 			var previousChord = new List<Note>();
 			Note previousNote = null;
-			for (var i = notes.IndexOf(n) - 1; i >= 0; i--) {
+			for (var i = NoteIndex(n, notes) - 1; i >= 0; i--) {
 				previousNote = notes[i] as Note;
-				if (previousNote != null)
+				if (IsPlayableNote(previousNote))
 					break;
 			}
 			if (!IsChord(previousNote, notes)) return false;
@@ -313,53 +300,37 @@ namespace mid2chart {
 		}
 
 		private static bool SameNoteAsPrevious(Note n, List<Event> notes) {
-			if (notes.IndexOf(n) == 0) return false;
-			for (int i = notes.IndexOf(n) - 1; i >= 0; i--) {
+			if (NoteIndex(n, notes) == 0) return false;
+			for (int i = NoteIndex(n, notes) - 1; i >= 0; i--) {
 				var n2 = notes[i] as Note;
-				if (n2 != null) {
-					if (Program.readOpenNotes && IsTap(n, notes)) return IsTap(n2, notes);
-					if (Program.readOpenNotes && IsTap(n2, notes)) return IsTap(n, notes);
-					else return !IsChord(n2, notes) && n2.note == n.note;
-				}
+				if (IsPlayableNote(n2))
+					return !IsChord(n2, notes) && n2.note == n.note;
 			}
 			return false;
 		}
 
 		private static bool IsChord(Note n, List<Event> notes) {
-			var index = notes.IndexOf(n);
-			if (index == 0) {
-				for (var i = 1; i < notes.Count; i++) {
-					var n2 = notes[i] as Note;
-					if (n2 != null) return notes[i].tick - n.tick == 0;
-				}
-			}
-			if (index == notes.Count - 1) {
-				for (var i = notes.Count - 2; i >= 0; i--) {
-					var n2 = notes[i] as Note;
-					if (n2 != null) return notes[i].tick - n.tick == 0;
-				}
-			}
-			bool check = false;
+			if (!IsPlayableNote(n)) return false;
+			var index = NoteIndex(n, notes);
 			for (var i = index + 1; i < notes.Count; i++) {
+				if (notes[i].tick != n.tick) break;
 				var n2 = notes[i] as Note;
-				if (n2 != null && notes[i].tick - n.tick == 0) check = true;
-				if (n2 != null && notes[i].tick - n.tick != 0) break;
+				if (IsPlayableNote(n2)) return true;
 			}
-			if (check) return check;
 			for (var i = index - 1; i >= 0; i--) {
+				if (notes[i].tick != n.tick) break;
 				var n2 = notes[i] as Note;
-				if (n2 != null && notes[i].tick - n.tick == 0) check = true;
-				if (n2 != null && notes[i].tick - n.tick != 0) break;
+				if (IsPlayableNote(n2)) return true;
 			}
-			return check;
+			return false;
 		}
 
 		private static long GetPreviousNoteDiff(Note n, List<Event> notes) {
 			if (notes[0] == n) return 192;
 			else {
-				for (int i = notes.IndexOf(n) - 1; i >= 0; i--) {
+				for (int i = NoteIndex(n, notes) - 1; i >= 0; i--) {
 					var previousNote = notes[i] as Note;
-					if (previousNote != null && n.tick - previousNote.tick != 0) {
+					if (IsPlayableNote(previousNote) && n.tick - previousNote.tick != 0) {
 						return n.tick - previousNote.tick;
 					}
 
@@ -369,26 +340,60 @@ namespace mid2chart {
 		}
 
 		private static bool IsTap(Note n, List<Event> notes) {
-			foreach (Event t in notes) {
-				if (!(t is Note))
-					continue;
-				if (t.tick > n.tick) break;
-				if (n.tick >= t.tick && n.tick < (t.tick + t.sus) && n.note == Note.T) {
-					//Console.WriteLine("{0} {1} {2}", n.tick, n.sus, n.note);
-					return true;
-				}
-			}
-			return false;
+			return tapMarkers.Contains(n.tick);
 		}
 
 		private static long GetNextNoteDiff(Note n, List<Event> notes) {
-			if (notes.IndexOf(n) == notes.Count - 1) return 1;
-			for (int i = notes.IndexOf(n) + 1; i < notes.Count; i++) {
+			if (NoteIndex(n, notes) == notes.Count - 1) return 1;
+			for (int i = NoteIndex(n, notes) + 1; i < notes.Count; i++) {
 				var nextNote = notes[i] as Note;
-				if (nextNote != null)
+				if (IsPlayableNote(nextNote))
 					return notes[i].tick - n.tick;
 			}
 			return 1;
+		}
+
+		private static int NoteIndex(Note note, List<Event> notes) {
+			int index;
+			return note != null && noteIndexes != null && noteIndexes.TryGetValue(note, out index)
+				? index
+				: notes.IndexOf(note);
+		}
+
+		private static bool IsPlayableNote(Note n) {
+			return n != null && ((n.note >= Note.G && n.note <= Note.O) || n.note == Note.S);
+		}
+
+		private sealed class MarkerIndex {
+			private readonly long[] starts;
+			private readonly long[] maximumEnds;
+
+			public MarkerIndex(List<Note> markers) {
+				starts = new long[markers.Count];
+				maximumEnds = new long[markers.Count];
+				long maximumEnd = long.MinValue;
+				for (var i = 0; i < markers.Count; i++) {
+					starts[i] = markers[i].tick;
+					maximumEnd = Math.Max(maximumEnd, markers[i].tick + Math.Max(1, markers[i].sus));
+					maximumEnds[i] = maximumEnd;
+				}
+			}
+
+			public bool Contains(long tick) {
+				var low = 0;
+				var high = starts.Length - 1;
+				var found = -1;
+				while (low <= high) {
+					var middle = low + ((high - low) >> 1);
+					if (starts[middle] <= tick) {
+						found = middle;
+						low = middle + 1;
+					} else {
+						high = middle - 1;
+					}
+				}
+				return found >= 0 && maximumEnds[found] > tick;
+			}
 		}
 	}
 }
